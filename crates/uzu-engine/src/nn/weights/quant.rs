@@ -1,98 +1,116 @@
 //! Schemes for storing weights with less bits while trying to preserve quality.
 
 use crate::{
-    backends::common::{HasBackend, gpu_types::trellis::TrellisCodebook, kernel::matmul::TrellisFormat},
+    backends::{Backend, common::HasBackend},
     data_type::QuantDataType,
-    nn::weights::MatrixDim,
+    nn::{
+        algebra::Product,
+        weights::{Matrix, MatrixDim, Shape, Vectors},
+    },
 };
 
-pub trait DecompressClaim {
-    /// De-quantize into a plain matrix.
-    fn decompress(&self) -> Decompress<&Self> {
-        Decompress(self)
-    }
-
-    fn decompressed_dim(&self) -> MatrixDim;
-}
-
-pub struct Decompress<W>(pub(in crate::nn) W);
-
 /// Classic quantization by rounding, with an optional [`Correction`].
-pub struct Affine<K: HasBackend> {
-    pub(super) codes: K::GlobalGpuBuffer,
-    pub(super) scales: K::GlobalGpuBuffer,
-    pub(super) correction: Correction<K>,
+pub struct Affine<B: Backend> {
+    pub(super) codes: B::GlobalGpuBuffer,
+    pub(super) scales: B::GlobalGpuBuffer,
+    pub(super) correction: Correction<B>,
     dtype: QuantDataType,
     group_size: u32,
-    pub(super) rows: u32,
-    pub(super) columns: u32,
-    pub(super) kernel: K,
+    pub(super) dim: MatrixDim,
 }
 
-pub enum Correction<K: HasBackend> {
+pub enum Correction<B: Backend> {
     Symmetric,
-    ZeroPoints(K::GlobalGpuBuffer),
-    Biases(K::GlobalGpuBuffer),
+    ZeroPoints(B::GlobalGpuBuffer),
+    Biases(B::GlobalGpuBuffer),
 }
 
-pub struct Lattice<K: HasBackend> {
-    pub(super) codes: K::GlobalGpuBuffer,
-    pub(super) row_scales: K::GlobalGpuBuffer,
-    pub(super) ladder_indices: K::GlobalGpuBuffer,
-    pub(super) ladder: K::GlobalGpuBuffer,
-    pub(super) codebook: K::GlobalGpuBuffer,
-    pub(super) rows: u32,
-    pub(super) columns: u32,
-    pub(super) kernel: K,
+pub struct Lattice<B: Backend> {
+    pub(super) codes: B::GlobalGpuBuffer,
+    pub(super) row_scales: B::GlobalGpuBuffer,
+    pub(super) ladder_indices: B::GlobalGpuBuffer,
+    pub(super) ladder: B::GlobalGpuBuffer,
+    pub(super) codebook: B::GlobalGpuBuffer,
+    pub(super) dim: MatrixDim,
 }
 
-pub struct Trellis<K: HasBackend> {
-    codes: K::GlobalGpuBuffer,
-    row_scales: K::GlobalGpuBuffer,
-    codebook: TrellisCodebook,
-    format: TrellisFormat,
-    pub(super) rows: u32,
-    pub(super) columns: u32,
-    kernel: K,
+pub struct Trellis<B: Backend> {
+    codes: B::GlobalGpuBuffer,
+    row_scales: B::GlobalGpuBuffer,
+    // XXX: what?
+    // codebook: TrellisCodebook,
+    // format: TrellisFormat,
+    pub(super) dim: MatrixDim,
 }
 
-/// De-quantization involves possibly performing a Hadamard rotation (this is useful to more evenly
-/// distribute values in a range, losing less precision when quantizing)
-pub struct Rotated<W: HasBackend> {
-    weight: W,
-    rotation: Option<HadamardRotation<W::GlobalGpuBuffer>>,
-}
-
-pub struct HadamardRotation<Buf> {
-    pub(super) signs: Buf,
-}
-
-impl<K: HasBackend> DecompressClaim for Affine<K> {
-    fn decompressed_dim(&self) -> MatrixDim {
-        (self.rows, self.columns).into()
+impl<B: Backend> Vectors for Affine<B> {
+    fn shape(&self) -> Shape {
+        self.dim.as_shape()
     }
 }
 
-impl<K: HasBackend> DecompressClaim for Trellis<K> {
-    fn decompressed_dim(&self) -> MatrixDim {
-        (self.rows, self.columns).into()
+impl<B: Backend> Vectors for Lattice<B> {
+    fn shape(&self) -> Shape {
+        self.dim.as_shape()
     }
 }
 
-impl<K: HasBackend> DecompressClaim for Lattice<K> {
-    fn decompressed_dim(&self) -> MatrixDim {
-        (self.rows, self.columns).into()
+impl<B: Backend> Vectors for Trellis<B> {
+    fn shape(&self) -> Shape {
+        self.dim.as_shape()
     }
 }
 
-impl<W: DecompressClaim + HasBackend> DecompressClaim for Rotated<W> {
-    fn decompressed_dim(&self) -> MatrixDim {
-        self.weight.decompressed_dim()
-    }
+impl<B: Backend> Matrix for Affine<B> {}
+impl<B: Backend> Matrix for Lattice<B> {}
+impl<B: Backend> Matrix for Trellis<B> {}
+
+// -- Rotations --
+
+// TODO: Add doc-comment explaining Hadamard
+pub struct HadamardRotation<B: Backend> {
+    pub(in crate::nn) signs: B::GlobalGpuBuffer,
+    block_size: u32,
+    dim: u32,
 }
 
-impl<W: DecompressClaim> super::Matrix for Decompress<&W> {
+// TODO: Add doc-comment explaining Kronecker
+pub struct KroneckerRotation<B: Backend> {
+    signs: B::GlobalGpuBuffer,
+    orthogonal_factor: B::GlobalGpuBuffer,
+    dim: u32,
+}
+
+impl<B: Backend> Vectors for HadamardRotation<B> {
+    fn shape(&self) -> Shape {
+        self.dim().as_shape()
+    }
+}
+impl<B: Backend> Matrix for HadamardRotation<B> {
     fn dim(&self) -> MatrixDim {
-        self.0.decompressed_dim()
+        MatrixDim::square(self.dim)
     }
 }
+
+impl<B: Backend> HasBackend for HadamardRotation<B> {
+    type Backend = B;
+}
+
+impl<B: Backend> Vectors for KroneckerRotation<B> {
+    fn shape(&self) -> Shape {
+        self.dim().as_shape()
+    }
+}
+impl<B: Backend> Matrix for KroneckerRotation<B> {
+    fn dim(&self) -> MatrixDim {
+        MatrixDim::square(self.dim)
+    }
+}
+
+impl<B: Backend> HasBackend for KroneckerRotation<B> {
+    type Backend = B;
+}
+
+pub type InputRotated<W, R> = Product<W, R>;
+pub type OutputRotated<W, R> = Product<R, W>;
+pub type InputOutputRotated<W, R> = Product<R, Product<W, R>>;
