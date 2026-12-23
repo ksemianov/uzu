@@ -51,6 +51,8 @@ mirai --model trymirai/Qwen4-35B-A3B-M
 
 If the model is not downloaded yet, `mirai` starts downloading it automatically.
 
+On supported local models, try `--prompt-lookup on` for edits that keep most of the original text.
+
 <details>
 <summary><b>Server</b></summary>
 <blockquote>

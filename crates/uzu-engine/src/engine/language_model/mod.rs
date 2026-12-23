@@ -15,10 +15,16 @@ use crate::{
     },
     engine::Engine,
     safetensors::{ParameterLoader, ParameterLoaderError},
-    speculators::dflash_tfm::{DFlashSpeculatorLoadError, DFlashTfmSpeculator},
+    speculators::{
+        dflash_tfm::{DFlashSpeculatorLoadError, DFlashTfmSpeculator},
+        prompt_lookup::LookupPolicy,
+    },
     utils::file,
 };
-pub use crate::{config::model::generation::GenerationConfig, utils::strict_serde::Unsupported};
+pub use crate::{
+    config::model::generation::GenerationConfig, speculators::prompt_lookup::PromptLookupMode,
+    utils::strict_serde::Unsupported,
+};
 
 pub mod grammar;
 pub mod state;
@@ -28,6 +34,7 @@ pub struct LanguageModel<B: Backend> {
     engine: Arc<Engine<B>>,
     decoder: Decoder<B>,
     speculator: Option<DFlashTfmSpeculator<B>>,
+    lookup_policy: LookupPolicy,
     sampling: Sampling<B>,
     context_ring_update: <B::Kernels as Kernels<B>>::ContextRingUpdateKernel,
     generation_config: GenerationConfig,
@@ -113,6 +120,8 @@ impl<B: Backend> Engine<B> {
             None => None,
         };
 
+        let lookup_policy =
+            LookupPolicy::new(&config, self.context.as_ref(), &decoder, speculator.as_ref(), speculator_path.is_some());
         let sampling = Sampling::new(config.decoder_config.vocab_size, data_type);
 
         let context_ring_update = <B::Kernels as Kernels<B>>::ContextRingUpdateKernel::new(&self.context)
@@ -142,6 +151,7 @@ impl<B: Backend> Engine<B> {
             engine: self.clone(),
             decoder,
             speculator,
+            lookup_policy,
             sampling,
             context_ring_update,
             generation_config,

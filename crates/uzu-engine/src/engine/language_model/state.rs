@@ -4,11 +4,13 @@ use thiserror::Error;
 use crate::{
     backends::common::Backend,
     encodable_block::{draft::common::DraftState, sampling::PRng, transformer::TransformerState},
-    engine::language_model::LanguageModel,
+    engine::language_model::{LanguageModel, PromptLookupMode},
+    speculators::prompt_lookup::{PromptLookup, minimum_match},
 };
 
 pub struct LanguageModelState<B: Backend> {
     pub(super) tokens: Vec<u64>,
+    pub(super) prompt_lookup: Option<PromptLookup<B>>,
     pub(super) prng: PRng,
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DraftState<B>>,
@@ -30,6 +32,8 @@ impl<B: Backend> LanguageModelState<B> {
 
 #[derive(Debug, Error)]
 pub enum LanguageModelCreateEmptyStateError<B: Backend> {
+    #[error("Prompt lookup: {0}")]
+    PromptLookup(String),
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Requested context length {requested} exceeds the model limit of {limit}")]
@@ -45,6 +49,16 @@ impl<B: Backend> LanguageModel<B> {
         requested_context_length: Option<u32>,
         sampling_seed: u64,
     ) -> Result<LanguageModelState<B>, LanguageModelCreateEmptyStateError<B>> {
+        let mode = PromptLookupMode::current().map_err(LanguageModelCreateEmptyStateError::PromptLookup)?;
+        self.create_empty_state_with_prompt_lookup(requested_context_length, sampling_seed, mode)
+    }
+
+    pub(crate) fn create_empty_state_with_prompt_lookup(
+        &self,
+        requested_context_length: Option<u32>,
+        sampling_seed: u64,
+        mode: PromptLookupMode,
+    ) -> Result<LanguageModelState<B>, LanguageModelCreateEmptyStateError<B>> {
         let model_limit = self.max_context_length();
         if let (Some(requested), Some(limit)) = (requested_context_length, model_limit)
             && requested > limit
@@ -55,7 +69,21 @@ impl<B: Backend> LanguageModel<B> {
             });
         }
 
-        let max_context_length = if self.speculator.is_some() {
+        let prompt_lookup = self
+            .lookup_policy
+            .budget_for(mode)
+            .map_err(|error| LanguageModelCreateEmptyStateError::PromptLookup(error.into()))?
+            .map(|budget| {
+                let min_match = minimum_match(self.speculator.is_some())
+                    .map_err(LanguageModelCreateEmptyStateError::PromptLookup)?;
+                PromptLookup::new(self.engine.context.as_ref(), budget, min_match)
+                    .map_err(LanguageModelCreateEmptyStateError::Backend)
+            })
+            .transpose()?;
+
+        // Speculative passes must fit the remaining context, even when the caller
+        // leaves the limit unset. Full attention already defaults to its RoPE limit.
+        let max_context_length = if self.speculator.is_some() || prompt_lookup.is_some() {
             requested_context_length.or(model_limit)
         } else {
             requested_context_length
@@ -79,6 +107,7 @@ impl<B: Backend> LanguageModel<B> {
 
         Ok(LanguageModelState {
             tokens,
+            prompt_lookup,
             prng,
             transformer_state,
             speculator_state,

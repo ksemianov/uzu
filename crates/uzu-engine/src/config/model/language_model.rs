@@ -8,4 +8,13 @@ pub struct LanguageModelConfig {
     pub generation_config: GenerationConfig,
     #[serde(default)]
     pub vision_config: Option<VisionConfig>,
+    /// Only list backend and device pairs validated for this exact package.
+    #[serde(default)]
+    pub prompt_lookup_devices: Box<[PromptLookupDevice]>,
+}
+
+#[uzu_config]
+pub struct PromptLookupDevice {
+    pub backend: String,
+    pub device: String,
 }

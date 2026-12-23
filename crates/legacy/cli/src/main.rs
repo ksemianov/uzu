@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use shoji::types::basic::ReasoningEffort;
+use uzu_engine::engine::language_model::PromptLookupMode;
 
 mod common;
 mod interactive;
@@ -23,6 +24,10 @@ struct Cli {
     /// Sampling seed for chat sessions. In server mode, the seed for requests that don't set `seed`.
     #[arg(long, value_name = "SEED", allow_negative_numbers = true, global = true)]
     seed: Option<i64>,
+    /// Reuse text in local replies (auto, on, off). Applies to all chats in this process.
+    /// Overrides UZU_PROMPT_LOOKUP. Auto requires a validated model and device.
+    #[arg(long, value_name = "MODE", global = true)]
+    prompt_lookup: Option<PromptLookupMode>,
     /// Disable built-in tools in interactive chat sessions.
     #[arg(long)]
     no_tools: bool,
@@ -68,6 +73,9 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(mode) = cli.prompt_lookup {
+        mode.set_process_default().map_err(anyhow::Error::msg)?;
+    }
 
     if !matches!(cli.command, Some(Commands::Server { .. }))
         && std::env::var("MIRAI_FILE_LOG").as_deref() != Ok("0")
@@ -126,4 +134,17 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn prompt_lookup_for_chat_and_server() {
+    use PromptLookupMode::*;
+    let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap();
+    let default = parse(&["mirai", "--model", "local", "-m", "hello"]);
+    assert_eq!((default.prompt_lookup, default.seed), (None, None));
+    assert_eq!(parse(&["mirai", "--model", "local", "-m", "hi", "--prompt-lookup", "on"]).prompt_lookup, Some(On));
+    assert_eq!(parse(&["mirai", "--prompt-lookup", "auto"]).prompt_lookup, Some(Auto));
+    let server = parse(&["mirai", "server", "--model", "local", "--prompt-lookup", "off", "--seed", "-7"]);
+    assert_eq!((server.prompt_lookup, server.seed), (Some(Off), Some(-7)));
+    assert!(Cli::try_parse_from(["mirai", "--prompt-lookup", "invalid"]).is_err());
 }

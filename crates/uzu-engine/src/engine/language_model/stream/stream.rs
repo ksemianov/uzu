@@ -588,47 +588,58 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         // Speculator pass
         let context_length =
             self.model_state.transformer_state.context_length() + target_accept_len.unwrap_or(0) as u32;
-        let mut cpu_token = None;
+        // Keep the root on the GPU during pipelined one-token decoding.
+        let (row, cpu_token) = if last_job.batch_dim().full_accept() {
+            (0, None)
+        } else {
+            let resolved = last_job
+                .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
+                .await?;
+            let (row, token) = resolved.last_output_token();
+            (row, Some(token))
+        };
+        let word = DataType::U32.size_in_bytes();
+        let target_output_token = last_job.output_tokens_buffer().subrange(row * word..(row + 1) * word);
+        let remaining = self.model_state.max_context_length.map(|limit| limit.saturating_sub(context_length));
         let mut trie_cpu = None;
         let mut tree_draft = None;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
-            && let Some(speculator) = &self.model.speculator
-            && let Some(shape) = speculator.make_shape(
-                self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
+            && let Some(lookup) = &self.model_state.prompt_lookup
+            && self.options.grammar.is_none()
+            && remaining.is_none_or(|left| left >= lookup.budget)
+            && (self.model.speculator.is_none() || cpu_token.is_some())
+            // Give the normal path the next step after an unsuccessful copy.
+            && !(last_job.batch_dim().is_flat() && target_accept_len.is_some_and(|n| n < lookup.budget as usize))
+            && let Some(draft) = crate::speculators::prompt_lookup::continuation(
+                self.model_state.tokens(),
+                self.metrics.num_tokens_returned,
+                context_length,
+                lookup.budget,
+                self.model.vocab_size,
+                lookup.min_match,
             ) {
-            let last_batch_dim = last_job.batch_dim();
-
-            let (target_output_norm, target_output_token) = if last_batch_dim.full_accept() {
-                let norm_buffer = last_job.output_norm_buffer().unwrap();
-                let token_buffer = last_job.output_tokens_buffer();
-                (norm_buffer.subrange(..), token_buffer.subrange(..))
-            } else {
-                // TODO(perf): CPU-bubble: for `accepted_indices`, to find where the root of the
-                // speculator should be (technically this is always resolved by having to wait for
-                // what tokens where emitted, so the actual bubble is in `generate`)
-                let resolved = last_job
-                    .resolve(
-                        &self.model.engine.context,
-                        self.options.grammar.as_mut(),
-                        self.options.timestamps.as_ref(),
-                    )
-                    .await?;
-                let batch_dim = &resolved.batch_dim;
-                let norm_buffer = resolved.output_norm_buffer.as_ref().unwrap();
-                let token_buffer = &resolved.output_tokens_buffer;
-
-                let (accepted_indices, _) = resolved.accepted_indices_and_input_tokens.as_ref().unwrap();
-                cpu_token = Some(resolved.last_output_token().1);
-
-                let row = (*accepted_indices.last().unwrap()) as usize;
-                let norm_row_bytes = norm_buffer.size() / batch_dim.size() as usize;
-                let token_word_bytes = DataType::U32.size_in_bytes();
-                (
-                    norm_buffer.subrange(row * norm_row_bytes..(row + 1) * norm_row_bytes),
-                    token_buffer.subrange(row * token_word_bytes..(row + 1) * token_word_bytes),
+            let proposal = lookup
+                .encode(
+                    target_output_token,
+                    draft,
+                    context_length,
+                    &self.model_state.prng,
+                    matches!(self.options.sampling_method, SamplingMethod::Stochastic { .. }),
+                    &mut command_buffer,
                 )
+                .map_err(LanguageModelStreamError::Backend)?;
+            (proposal.topology, proposal.token_ids, proposal.seeds, None)
+        } else if self.propose_trie
+            && let Some(speculator) = &self.model.speculator
+            && let Some(shape) = speculator.make_shape(remaining)
+        {
+            let norm_buffer = last_job.output_norm_buffer().unwrap();
+            let target_output_norm = if last_job.batch_dim().full_accept() {
+                norm_buffer.subrange(..)
+            } else {
+                let bytes = norm_buffer.size() / last_job.batch_dim().size() as usize;
+                norm_buffer.subrange(row * bytes..(row + 1) * bytes)
             };
-
             let mut draft = speculator.encode_draft(
                 self.model_state.speculator_state.as_mut().unwrap(),
                 target_output_token,
@@ -657,32 +668,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
         } else {
-            let batch_dim = BatchTopology::flat(1);
-            let context = command_buffer.context();
-            let token_word_bytes = DataType::U32.size_in_bytes();
-            let mut token_ids = context
-                .create_buffer_gpu(batch_dim.size() as usize * token_word_bytes)
-                .map_err(LanguageModelStreamError::Backend)?;
-
-            let token_range = if last_job.batch_dim().full_accept() {
-                0..token_word_bytes
-            } else {
-                // Technically a CPU-bubble, but only hit at the end of context window.
-                let resolved = last_job
-                    .resolve(
-                        &self.model.engine.context,
-                        self.options.grammar.as_mut(),
-                        self.options.timestamps.as_ref(),
-                    )
-                    .await?;
-                let (row, token) = resolved.last_output_token();
-                cpu_token = Some(token);
-                row * token_word_bytes..(row + 1) * token_word_bytes
-            };
-
-            command_buffer.encode_copy(last_job.output_tokens_buffer().subrange(token_range), &mut token_ids);
-
-            (batch_dim, token_ids, None, None)
+            let mut token_ids =
+                command_buffer.context().create_buffer_gpu(word).map_err(LanguageModelStreamError::Backend)?;
+            command_buffer.encode_copy(target_output_token, &mut token_ids);
+            (BatchTopology::flat(1), token_ids, None, None)
         };
 
         if let (Some(accept_len), GenerationJob::Resolved(resolved)) = (target_accept_len, &last_job) {
@@ -963,6 +952,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             return Ok(None);
         }
 
+        // The next decode pass commits the target. Lookup has no drafter state to update.
+        if !target && self.model.speculator.is_none() && self.context_ring.is_none() {
+            resolved.capture_span.take();
+            return Ok(None);
+        }
+
         let mut command_buffer = self.start_recording("accept")?;
 
         let (accepted_token_indices, accepted_input_token_ids) =
@@ -1208,24 +1203,32 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         Some(token)
     }
 
+    async fn queue_for_emit(
+        &mut self,
+        job: GenerationJob<B>,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
+            self.submitter.model_state.transformer_state.context_length() >= max_context_length
+        });
+
+        if job.batch_dim().full_accept() && !context_full {
+            let (last_job, new_job) = self.submitter.get_and_queue_pass(job, None).await?;
+            self.job = Some(new_job);
+            self.emitting = Some((last_job, 0));
+        } else {
+            let resolved = self.submitter.resolve_take(job).await?;
+            self.emitting = Some((resolved, 0))
+        }
+        Ok(())
+    }
+
     pub async fn generate(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
         if let Some(token) = self.emit_token() {
             return Ok(Some(token));
         }
 
         if let Some(job) = self.job.take() {
-            let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
-                self.submitter.model_state.transformer_state.context_length() >= max_context_length
-            });
-
-            if job.batch_dim().full_accept() && !context_full {
-                let (last_job, new_job) = self.submitter.get_and_queue_pass(job, None).await?;
-                self.job = Some(new_job);
-                self.emitting = Some((last_job, 0));
-            } else {
-                let resolved = self.submitter.resolve_take(job).await?;
-                self.emitting = Some((resolved, 0))
-            }
+            self.queue_for_emit(job).await?;
         } else if let Some((mut queued, emitted_len)) = self.emitting.take() {
             let target_accept_len = (!queued.batch_dim.full_accept()).then_some(emitted_len);
             let context_full = self.submitter.model_state.max_context_length.is_some_and(|max_context_length| {
@@ -1252,9 +1255,14 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
 
             // Important to keep `last_resolved` alive
             if let Some((last_resolved, new_job)) = queued_pass {
-                let resolved_new = self.submitter.resolve_take(new_job).await?;
+                // After a lookup miss, resume pipelining one-token steps.
+                if self.submitter.model.speculator.is_none() && self.submitter.model_state.prompt_lookup.is_some() {
+                    self.queue_for_emit(new_job).await?;
+                } else {
+                    let resolved = self.submitter.resolve_take(new_job).await?;
+                    self.emitting = Some((resolved, 0));
+                }
                 drop(last_resolved);
-                self.emitting = Some((resolved_new, 0))
             } else {
                 assert!(self.emit_token().is_none());
             }
