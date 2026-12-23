@@ -2,6 +2,7 @@ mod content_part;
 mod error;
 mod log;
 mod request_info;
+mod session_pool;
 
 pub mod chat_completions;
 pub mod chat_tool_calls;
@@ -15,4 +16,5 @@ pub use chat_completions::{ChatState, handle_chat_completions};
 pub use decisions::{DecisionState, handle_decisions, handle_system_one};
 pub use models::handle_models;
 pub use runner::run_server;
+pub(crate) use session_pool::SessionLimits;
 pub use state::ServerState;

@@ -1,4 +1,6 @@
-use anyhow::Result;
+use std::num::NonZeroUsize;
+
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use shoji::types::basic::ReasoningEffort;
 
@@ -6,6 +8,10 @@ mod common;
 mod interactive;
 mod server;
 mod storage;
+
+#[cfg(test)]
+#[path = "../unit/main_test.rs"]
+mod tests;
 
 #[derive(Parser)]
 #[command(name = "cli", bin_name = "cli", version, args_conflicts_with_subcommands = true)]
@@ -42,12 +48,14 @@ enum Commands {
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// Reuse the previous request's state when the new prompt extends it (enabled by default).
+        /// Reuse chat prefixes (enabled by default).
         #[arg(long = "prefix-cache", action = clap::ArgAction::SetTrue, conflicts_with = "no_prefix_cache")]
         prefix_cache: bool,
-        /// Reset the session on every request, disabling prefix cache reuse.
+        /// Start each request with a fresh session and discard its history afterwards.
         #[arg(long = "no-prefix-cache", action = clap::ArgAction::SetTrue)]
         no_prefix_cache: bool,
+        #[command(flatten)]
+        sessions: SessionArgs,
         /// Print verbose information into the file log
         #[arg(long)]
         verbose_file_log: bool,
@@ -63,6 +71,30 @@ enum Commands {
         #[arg(long)]
         verify: bool,
     },
+}
+
+#[derive(clap::Args)]
+struct SessionArgs {
+    /// Maximum chat sessions in memory, including active requests. Each session retains its own model state.
+    #[arg(long, default_value = "2", value_name = "N")]
+    max_cached_sessions: NonZeroUsize,
+    /// Maximum concurrent chat requests. Cannot exceed --max-cached-sessions.
+    /// Requests with the same prompt_cache_key run in order. Missing and empty keys share one session.
+    #[arg(long, default_value = "1", value_name = "N")]
+    max_active_requests: NonZeroUsize,
+}
+
+impl SessionArgs {
+    fn limits(self) -> Result<server::SessionLimits> {
+        ensure!(
+            self.max_active_requests <= self.max_cached_sessions,
+            "--max-active-requests cannot exceed --max-cached-sessions"
+        );
+        Ok(server::SessionLimits {
+            max_cached: self.max_cached_sessions.get(),
+            max_active: self.max_active_requests.get(),
+        })
+    }
 }
 
 #[tokio::main]
@@ -89,6 +121,7 @@ async fn run(cli: Cli) -> Result<()> {
             host,
             prefix_cache,
             no_prefix_cache,
+            sessions,
             verbose_file_log,
             measure_energy,
         }) => {
@@ -97,6 +130,7 @@ async fn run(cli: Cli) -> Result<()> {
                 host,
                 port,
                 prefix_cache || !no_prefix_cache,
+                sessions.limits()?,
                 verbose_file_log,
                 cli.seed,
                 measure_energy,

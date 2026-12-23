@@ -56,5 +56,8 @@ unicode-width.workspace = true
 uuid.workspace = true
 uzu = { workspace = true, default-features = false }
 
+[dev-dependencies]
+tokio-util.workspace = true
+
 [lints]
 workspace = true

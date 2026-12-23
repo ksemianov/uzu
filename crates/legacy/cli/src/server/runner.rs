@@ -13,7 +13,7 @@ use uzu::{
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, handle_chat_completions, handle_decisions, handle_models,
+        ChatState, DecisionState, ServerState, SessionLimits, handle_chat_completions, handle_decisions, handle_models,
         handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
@@ -24,6 +24,7 @@ pub async fn run_server(
     host: String,
     port: u16,
     prefix_cache: bool,
+    limits: SessionLimits,
     verbose_file_logs: bool,
     seed: Option<i64>,
     measure_energy: bool,
@@ -99,14 +100,12 @@ pub async fn run_server(
                 seed,
             })
         });
-        let session = engine.chat(resolved, chat_config).await.context("Failed to create chat session")?;
-        let state = ChatState {
-            session: Arc::new(Mutex::new(session)),
-            thinking_support,
-            prefix_cache,
-        };
+        let instance = engine.chat_instance(resolved, chat_config).await.context("Failed to load chat model")?;
+        let state = ChatState::new(instance, thinking_support, prefix_cache, measure_energy, limits)
+            .await
+            .context("Failed to create chat session")?;
         let rocket = rocket
-            .manage(state)
+            .manage(Arc::new(state))
             .mount("/", routes![handle_chat_completions, handle_models])
             .mount("/v1", routes![handle_chat_completions, handle_models]);
         let prefix_cache_enabled = if prefix_cache {
@@ -117,10 +116,13 @@ pub async fn run_server(
         let details = format!(
             concat!(
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
+                "   Max cached sessions: {max_cached_sessions}, max active requests: {max_active_requests}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
             prefix_cache_enabled = prefix_cache_enabled,
+            max_cached_sessions = limits.max_cached,
+            max_active_requests = limits.max_active,
         );
         (rocket, "OpenAI-compatible server", details)
     };

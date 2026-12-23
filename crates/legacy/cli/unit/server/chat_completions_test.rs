@@ -1,6 +1,9 @@
 use super::*;
 use crate::common::thinking::ReasoningEffortSet;
 
+#[path = "chat_sessions_test.rs"]
+mod chat_sessions;
+
 fn request(json: &str) -> ChatCompletionRequest {
     serde_json::from_str(json).expect("valid request json")
 }
