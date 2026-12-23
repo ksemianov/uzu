@@ -136,7 +136,7 @@ impl<B: Backend> MessageGates<B> {
         for (projection, input) in self.hidden_projections.iter().zip(inputs) {
             let normalized = self
                 .rms_norm
-                .encode(input, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(input, 0, row_count, None, None, command_buffer)
                 .map_err(ResidualEncodeError::Backend)?;
             hidden_low_ranks.push(projection.encode(normalized, row_count, command_buffer)?);
         }
@@ -174,7 +174,7 @@ impl<B: Backend> MessageGates<B> {
             );
             let normalized_message = self
                 .rms_norm
-                .encode(&message, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
+                .encode(&message, 0, row_count, None, None, command_buffer)
                 .map_err(ResidualEncodeError::Backend)?;
             let message_low_rank = gate.message_projection.encode(normalized_message, row_count, command_buffer)?;
 

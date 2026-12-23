@@ -292,13 +292,17 @@ impl<B: Backend> Sublayer<B> {
         }
 
         let post_norm = if let Some(norm_config) = &config.post_norm_config {
+            let mode = match residual_config {
+                AnyResidualConfig::AdditiveResidualConfig(_) => ShortcutMode::AddAfterNorm,
+                _ => ShortcutMode::None,
+            };
             Some(
                 Normalization::new(
                     model_dim,
                     data_type,
                     data_type,
                     None,
-                    ShortcutMode::None,
+                    mode,
                     norm_config,
                     &parameter_tree.subtree("post_norm"),
                     context,
@@ -335,8 +339,8 @@ impl<B: Backend> Sublayer<B> {
         command_buffer: &mut B::Encoder,
         body: impl FnOnce(SublayerInput<B>, &mut B::Encoder) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
-            let mut hidden = if let Some(conv) = &self.conv {
+        let encode_body = |input, command_buffer: &mut B::Encoder| {
+            if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
                     // Rejected in `TransformerLayer::new`.
                     unreachable!()
@@ -345,19 +349,19 @@ impl<B: Backend> Sublayer<B> {
                 let (conv_output, coefficients) = conv.encode_pre_convolution(&hidden, row_count, command_buffer)?;
                 let body_output = body(SublayerInput::Single(conv_output), command_buffer)?;
                 conv.encode_post_convolution(&body_output, &coefficients, row_count, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?
+                    .map_err(TransformerLayerError::Backend)
             } else {
-                body(input, command_buffer)?
-            };
-
-            if let Some(post_norm) = &self.post_norm {
-                hidden = post_norm
-                    .encode(&hidden, 0, row_count, None::<&mut B::ScratchBuffer>, command_buffer)
-                    .map_err(TransformerLayerError::Backend)?;
+                body(input, command_buffer)
             }
-
-            Ok(hidden)
-        })
+        };
+        self.connection.encode(
+            stream,
+            row_count,
+            self.pre_norm.as_ref(),
+            self.post_norm.as_ref(),
+            command_buffer,
+            encode_body,
+        )
     }
 }
 
